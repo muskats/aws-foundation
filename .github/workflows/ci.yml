@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  identifier-check:
+    name: identifier-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/check-identifiers.sh
+
+  plan:
+    name: plan
+    needs: identifier-check
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - run: echo "Mock. terraform plan goes here."
+
+  # Apply is manual twice: only the owner can publish a release, and the
+  # apply environment waits for approval before this job starts.
+  apply:
+    name: apply
+    needs: identifier-check
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: apply
+    concurrency:
+      group: apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      # id-token: write is added once the AWS OIDC role exists.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Release commit must be on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - run: echo "Mock. terraform apply goes here."

@@ -1,0 +1,3 @@
+# Lines matching a pattern here are skipped by scripts/check-identifiers.sh.
+# One extended regex per line.
+@example\.(com|org|net)

@@ -1,0 +1,26 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+# .terraform.lock.hcl is committed on purpose, it pins provider versions.
+
+# Real values live in the private repo
+*.tfvars
+*.tfvars.json
+.env
+.env.*
+
+# Local tools
+.DS_Store
+.idea/
+.vscode/
