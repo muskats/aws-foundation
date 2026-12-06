@@ -1,0 +1,449 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bootstrap for aws-foundation. GitHub OIDC provider, Terraform state bucket,
+  CI roles and the permissions boundary for roles Terraform creates.
+  Deployed once by the root user in the management account, eu-west-1.
+  Not managed by Terraform.
+
+Parameters:
+  GitHubOwner:
+    Type: String
+    Default: muskats
+  GitHubOwnerId:
+    Type: String
+    AllowedPattern: "^[0-9]+$"
+    Description: Numeric owner ID from the repo's OIDC subject claim.
+  GitHubRepo:
+    Type: String
+    Default: aws-foundation
+  GitHubRepoId:
+    Type: String
+    AllowedPattern: "^[0-9]+$"
+    Description: Numeric repo ID from the repo's OIDC subject claim.
+  ApplyEnvironment:
+    Type: String
+    Default: apply
+  StateBucketSuffix:
+    Type: String
+    AllowedPattern: "^[a-z0-9]{6}$"
+    Description: Six random lowercase characters. S3 bucket names are global.
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      Tags:
+        - Key: project
+          Value: aws-foundation
+        - Key: account
+          Value: mgmt
+        - Key: environment
+          Value: shared
+        - Key: origin
+          Value: cfn
+        - Key: service
+          Value: oidc
+        - Key: purpose
+          Value: githuboidc
+        - Key: owner
+          Value: muskats
+        - Key: source
+          Value: aws-foundation/bootstrap
+
+  StateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "mgmt-cfn-s3-tfstate${StateBucketSuffix}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-state-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: project
+          Value: aws-foundation
+        - Key: account
+          Value: mgmt
+        - Key: environment
+          Value: shared
+        - Key: origin
+          Value: cfn
+        - Key: service
+          Value: s3
+        - Key: purpose
+          Value: tfstate
+        - Key: owner
+          Value: muskats
+        - Key: source
+          Value: aws-foundation/bootstrap
+        - Key: data-classification
+          Value: confidential
+
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt StateBucket.Arn
+              - !Sub "${StateBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: DenyOldTls
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt StateBucket.Arn
+              - !Sub "${StateBucket.Arn}/*"
+            Condition:
+              NumericLessThan:
+                s3:TlsVersion: "1.2"
+
+  # AWS::IAM::ManagedPolicy has no Tags property in CloudFormation, so this one is untagged.
+  # Cap for every role Terraform creates. The apply role can only create
+  # roles that carry this boundary, so it can't create a role stronger than itself.
+  TerraformBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: mgmt-cfn-iam-tfboundary
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowWithinBoundary
+            Effect: Allow
+            Action: "*"
+            Resource: "*"
+          - Sid: DenyLongLivedCredentials
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:CreateAccessKey
+              - iam:CreateLoginProfile
+            Resource: "*"
+          - Sid: DenyLeavingOrDeletingTheOrganization
+            Effect: Deny
+            Action:
+              - organizations:LeaveOrganization
+              - organizations:DeleteOrganization
+            Resource: "*"
+          # A role inside the boundary must not create a role outside it.
+          - Sid: DenyRolesWithoutThisBoundary
+            Effect: Deny
+            Action:
+              - iam:CreateRole
+              - iam:PutRolePermissionsBoundary
+            Resource: "*"
+            Condition:
+              StringNotEquals:
+                iam:PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/mgmt-cfn-iam-tfboundary"
+          - Sid: DenyRemovingBoundaries
+            Effect: Deny
+            Action: iam:DeleteRolePermissionsBoundary
+            Resource: "*"
+          - Sid: DenyNewIdentityProviders
+            Effect: Deny
+            Action:
+              - iam:CreateOpenIDConnectProvider
+              - iam:CreateSAMLProvider
+            Resource: "*"
+          - Sid: DenyRootEmailChanges
+            Effect: Deny
+            Action:
+              - account:StartPrimaryEmailUpdate
+              - account:AcceptPrimaryEmailUpdate
+            Resource: "*"
+          - Sid: DenyChangingTheBootstrapStack
+            Effect: Deny
+            NotAction:
+              - cloudformation:Describe*
+              - cloudformation:Get*
+              - cloudformation:List*
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*"
+          - Sid: DenyChangingTheStateBucket
+            Effect: Deny
+            Action:
+              - s3:DeleteBucket
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketVersioning
+              - s3:PutEncryptionConfiguration
+              - s3:PutBucketPublicAccessBlock
+              - s3:PutLifecycleConfiguration
+              - s3:PutBucketOwnershipControls
+            Resource: !Sub "arn:${AWS::Partition}:s3:::mgmt-cfn-s3-tfstate${StateBucketSuffix}"
+          - Sid: DenyChangingTheBootstrap
+            Effect: Deny
+            NotAction:
+              - iam:Get*
+              - iam:List*
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/mgmt-cfn-iam-ghaplan"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/mgmt-cfn-iam-ghaapply"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/mgmt-cfn-iam-tfboundary"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+
+  # Read-only. Reachable from pull requests and pushes to main.
+  PlanRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: mgmt-cfn-iam-ghaplan
+      MaxSessionDuration: 3600
+      Tags:
+        - Key: project
+          Value: aws-foundation
+        - Key: account
+          Value: mgmt
+        - Key: environment
+          Value: shared
+        - Key: origin
+          Value: cfn
+        - Key: service
+          Value: iam
+        - Key: purpose
+          Value: ghaplan
+        - Key: owner
+          Value: muskats
+        - Key: source
+          Value: aws-foundation/bootstrap
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub":
+                  - !Sub "repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:pull_request"
+                  - !Sub "repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:ref:refs/heads/main"
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+      Policies:
+        - PolicyName: state-lock
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # terraform plan takes the state lock, so plan needs to write the lock file.
+              - Sid: WriteLockFileOnly
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "${StateBucket.Arn}/*.tflock"
+
+  # Reachable only from the protected apply environment, which only runs on a release.
+  ApplyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: mgmt-cfn-iam-ghaapply
+      MaxSessionDuration: 3600
+      Tags:
+        - Key: project
+          Value: aws-foundation
+        - Key: account
+          Value: mgmt
+        - Key: environment
+          Value: shared
+        - Key: origin
+          Value: cfn
+        - Key: service
+          Value: iam
+        - Key: purpose
+          Value: ghaapply
+        - Key: owner
+          Value: muskats
+        - Key: source
+          Value: aws-foundation/bootstrap
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub": !Sub "repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:environment:${ApplyEnvironment}"
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSOrganizationsFullAccess"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSSSOMasterAccountAdministrator"
+      Policies:
+        - PolicyName: apply
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: State
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !GetAtt StateBucket.Arn
+                  - !Sub "${StateBucket.Arn}/*"
+              - Sid: FoundationServices
+                Effect: Allow
+                Action:
+                  - account:GetAlternateContact
+                  - account:PutAlternateContact
+                  - account:DeleteAlternateContact
+                  - account:GetContactInformation
+                  - account:ListRegions
+                  - account:GetRegionOptStatus
+                  - identitystore:*
+                  - sso:*
+                  - budgets:*
+                  - ce:*
+                  - cloudformation:*
+                Resource: "*"
+              - Sid: CentralizedRootAccess
+                Effect: Allow
+                Action:
+                  - iam:EnableOrganizationsRootCredentialsManagement
+                  - iam:EnableOrganizationsRootSessions
+                  - iam:DisableOrganizationsRootCredentialsManagement
+                  - iam:DisableOrganizationsRootSessions
+                  - iam:ListOrganizationsFeatures
+                Resource: "*"
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: "*"
+              - Sid: CreateRolesOnlyWithBoundary
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:PutRolePermissionsBoundary
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/tf/*"
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref TerraformBoundary
+              - Sid: ManageTerraformRoles
+                Effect: Allow
+                Action:
+                  - iam:DeleteRole
+                  - iam:UpdateRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/tf/*"
+              - Sid: ManageTerraformPolicies
+                Effect: Allow
+                Action:
+                  - iam:CreatePolicy
+                  - iam:CreatePolicyVersion
+                  - iam:DeletePolicy
+                  - iam:DeletePolicyVersion
+                  - iam:TagPolicy
+                  - iam:UntagPolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/tf/*"
+              - Sid: DenyRemovingBoundaries
+                Effect: Deny
+                Action: iam:DeleteRolePermissionsBoundary
+                Resource: "*"
+              - Sid: DenyNewIdentityProviders
+                Effect: Deny
+                Action:
+                  - iam:CreateOpenIDConnectProvider
+                  - iam:CreateSAMLProvider
+                Resource: "*"
+              - Sid: DenyRootEmailChanges
+                Effect: Deny
+                Action:
+                  - account:StartPrimaryEmailUpdate
+                  - account:AcceptPrimaryEmailUpdate
+                Resource: "*"
+              - Sid: DenyLongLivedCredentials
+                Effect: Deny
+                Action:
+                  - iam:CreateUser
+                  - iam:CreateAccessKey
+                  - iam:CreateLoginProfile
+                Resource: "*"
+              - Sid: DenyLeavingOrDeletingTheOrganization
+                Effect: Deny
+                Action:
+                  - organizations:LeaveOrganization
+                  - organizations:DeleteOrganization
+                Resource: "*"
+              - Sid: DenyChangingTheBootstrapIam
+                Effect: Deny
+                NotAction:
+                  - iam:Get*
+                  - iam:List*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/mgmt-cfn-iam-ghaplan"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/mgmt-cfn-iam-ghaapply"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/mgmt-cfn-iam-tfboundary"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+              - Sid: DenyChangingTheBootstrapStack
+                Effect: Deny
+                NotAction:
+                  - cloudformation:Describe*
+                  - cloudformation:Get*
+                  - cloudformation:List*
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*"
+              - Sid: DenyChangingTheStateBucket
+                Effect: Deny
+                Action:
+                  - s3:DeleteBucket
+                  - s3:PutBucketPolicy
+                  - s3:DeleteBucketPolicy
+                  - s3:PutBucketVersioning
+                  - s3:PutEncryptionConfiguration
+                  - s3:PutBucketPublicAccessBlock
+                  - s3:PutLifecycleConfiguration
+                  - s3:PutBucketOwnershipControls
+                Resource: !GetAtt StateBucket.Arn
+
+Outputs:
+  OidcProviderArn:
+    Value: !Ref GitHubOidcProvider
+  StateBucketName:
+    Value: !Ref StateBucket
+  PlanRoleArn:
+    Value: !GetAtt PlanRole.Arn
+  ApplyRoleArn:
+    Value: !GetAtt ApplyRole.Arn
+  BoundaryPolicyArn:
+    Value: !Ref TerraformBoundary
