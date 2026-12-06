@@ -1,0 +1,48 @@
+# Decisions
+
+- **No Control Tower**: the same structure built in Terraform. Cheaper, and every piece is visible in code.
+- **CloudFormation bootstrap**: one stack with the GitHub OIDC provider, the Terraform state bucket and the CI roles.
+  - Deployed once by the root user, as part of the initial setup.
+  - Everything after that is Terraform, applied by CI.
+  - Terraform doesn't manage the bootstrap stack. A bad apply can't remove its own access.
+- **Terraform state**: two buckets.
+  - `mgmt`: organization and identity state, in the bootstrap bucket.
+  - `infra`: infrastructure and workload state, in a bucket created by Terraform.
+- **Console only**: turning on the Identity Center organization instance and its MFA settings.
+  - There is no API for either.
+  - Done during the initial setup.
+- **Identity Center**: in Terraform in this repository.
+  - Users, groups, permission sets and assignments.
+  - Same review and approval as everything else.
+  - Names and emails served via environment secrets.
+- **Dedicated `identity` account**: delegated admin for Identity Center.
+  - Following AWS Security Reference Architecture.
+  - Management account access is assigned to named users directly, not through groups.
+    - Prevent delegated admin self-granting management access by changing a group membership.
+- **Apply on releases only**: merging to `main` plans, publishing a release applies.
+- **Naming**: `<account>-<origin>-<service>-<purpose>`, for example `mgmt-manual-budget-monthlytotal`.
+  - Origin:
+    - `manual`
+    - `tf`
+    - `cfn`
+    - `stackset`.
+  - Names AWS sets itself stay as they are.
+- **Tagging**: every resource that supports tags gets the same mandatory set, from the start.
+  - `project`: `aws-foundation`
+  - `account`: account short name, such as `mgmt` or `dev`
+  - `environment`:
+    - `shared`
+    - `dev`
+    - `prod`
+    - `origin`:
+    - `manual`
+    - `tf`
+    - `cfn`
+    - `stackset`
+  - `service`: short AWS service name, such as `s3` or `iam`
+  - `purpose`: same as the resource name
+  - `owner`: GitHub handle of the owner
+  - `source`: repo and folder that define it, such as `aws-foundation/bootstrap`
+  - `data-classification`: `public`, `internal` or `confidential`, on data stores only
+  - Lowercase keys and values. No personal data in tags.
+  - Enforced by code (Terraform `default_tags`, tags in every CloudFormation resource) and later by an Organizations tag policy.
